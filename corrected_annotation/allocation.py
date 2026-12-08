@@ -61,7 +61,25 @@ def solve(scale, calibration, budget, kappa, pooled=False, arm=None):
         np.testing.assert_allclose(answer[use].mean(),budget,rtol=0,atol=1e-12)
     return answer
 
-def pilot_predictions(x,z,observed_y,pilot,r,fold,mode,propensity='logistic'):
+def pilot_predictions(x,z,observed_y,pilot,r,fold,mode,propensity='logistic',
+                      *, proxy=None, variance_shrinkage=0.):
+    """Learn residual variance from available pilot labels, optionally given a proxy.
+
+    Treatment propensity always uses X alone. Shrinkage is a fixed fraction
+    toward the arm's mean pilot OOB squared residual, not a fitted parameter.
+    """
+    if not np.isfinite(variance_shrinkage) or not 0 <= variance_shrinkage <= 1:
+        raise ValueError('variance_shrinkage must lie in [0, 1]')
+    if mode not in ('all', 'own', 'cross'):
+        raise ValueError('Unknown pilot prediction mode')
+    features = x
+    if proxy is not None:
+        proxy = np.asarray(proxy, dtype=float)
+        if proxy.ndim == 1:
+            proxy = proxy[:, None]
+        if proxy.ndim != 2 or proxy.shape[0] != len(z) or not np.isfinite(proxy).all():
+            raise ValueError('Proxy must have one finite row per observation')
+        features = np.column_stack((x, proxy))
     e=np.zeros(len(z));v=np.zeros(len(z));fallback=np.zeros(len(z),bool)
     groups=[np.ones(len(z),bool)] if mode=='all' else [fold==f for f in [0,1]]
     for group_index,test in enumerate(groups):
@@ -74,10 +92,13 @@ def pilot_predictions(x,z,observed_y,pilot,r,fold,mode,propensity='logistic'):
             continue
         for arm in [0,1]:
             labels=train&r&(z==arm)
-            model=rf(oob=True).fit(x[labels],observed_y[labels])
-            beta,_=nnls(np.c_[np.ones(labels.sum()),x[labels]],(observed_y[labels]-model.oob_prediction_)**2)
+            model=rf(oob=True).fit(features[labels],observed_y[labels])
+            residual_square=(observed_y[labels]-model.oob_prediction_)**2
+            beta,_=nnls(np.c_[np.ones(labels.sum()),features[labels]],residual_square)
             target=test&(z==arm)
-            v[target]=np.maximum(np.c_[np.ones(target.sum()),x[target]]@beta,1e-8)
+            raw=np.maximum(np.c_[np.ones(target.sum()),features[target]]@beta,1e-8)
+            arm_mean=max(float(residual_square.mean()),1e-8)
+            v[target]=(1-variance_shrinkage)*raw+variance_shrinkage*arm_mean
     return e,v,fallback
 
 def sbw(x, z, fold, tolerance):

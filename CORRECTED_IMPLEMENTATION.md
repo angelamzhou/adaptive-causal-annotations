@@ -58,3 +58,25 @@ cells, constant covariates in SBW, logistic objective/translation invariance, an
 forest classifier parity. All test inputs are generated; no private data or
 experiment artifacts are required. Forest versus logistic is an explicit model
 choice, not a bug fix or evidence of superior causal accuracy.
+
+## Proxy-conditioned allocation and outcome modes
+
+`draw` now conditions both pilot outcome fitting and squared-residual prediction
+on `(X, proxy)`. Propensity fitting still uses `X` only. Direct calls to `designs`
+or `pilot_predictions` must pass `proxy=...` for this behavior; omitting it keeps
+the original X-only allocation. Hidden labels remain excluded from both fits.
+
+Set `variance_shrinkage=.1` to use the stabilized allocation from the updated
+progress SBW experiment: 90% of the predicted variance plus 10% of the treatment
+arm's mean pilot out-of-bag squared residual. The default is zero for explicit
+backward compatibility. This option changes allocation for the entire draw, not
+just one weighting method, and is recorded in every result row. Select its value
+before evaluation; it is not tuned using the final outcome errors.
+
+Use outcome mode `covariate` when the proxy is simply an extra predictor of a
+recorded outcome (the placement setup). It returns identical base and augmented
+predictions, so the score reduces to ordinary AIPW with proxy-augmented outcome
+regressions. The `llm-eff` and `llm-residual` modes retain the progress score's
+separate proxy correction. All three weighting options, including SBW, are used
+inside augmented scores, not standalone weighted means. SBW balances supplied
+X means; it does not fit a representer of the annotation probability.

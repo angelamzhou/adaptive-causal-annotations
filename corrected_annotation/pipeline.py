@@ -43,9 +43,11 @@ def fit_weights(x, z, fold, propensity='logistic'):
     return weights, clipping, audit, failures
 
 
-def designs(x, z, observed_pilot_y, pilot, pilot_r, fold, budget, uniforms, propensity='logistic'):
+def designs(x, z, observed_pilot_y, pilot, pilot_r, fold, budget, uniforms, propensity='logistic',
+            *, proxy=None, variance_shrinkage=0.):
     """Same pooled, cross-fitted allocation as the completed synthetic study."""
-    e, v, fallback = pilot_predictions(x, z, observed_pilot_y, pilot, pilot_r, fold, 'cross', propensity)
+    e, v, fallback = pilot_predictions(x, z, observed_pilot_y, pilot, pilot_r, fold, 'cross', propensity,
+                                       proxy=proxy, variance_shrinkage=variance_shrinkage)
     kappa = pilot.mean()
     for policy in POLICIES:
         if policy == 'random':
@@ -67,6 +69,13 @@ def designs(x, z, observed_pilot_y, pilot, pilot_r, fold, budget, uniforms, prop
 
 def outcome_predictions(x, z, observed_y, proxy, r, fold, method):
     """Two-fold predictions; a singleton fits normally, zero labels fail explicitly."""
+    if method not in ('llm-eff', 'llm-residual', 'covariate'):
+        raise ValueError('Unknown outcome method')
+    proxy = np.asarray(proxy, dtype=float)
+    if proxy.ndim == 1:
+        proxy = proxy[:, None]
+    if proxy.ndim != 2 or proxy.shape[0] != len(z) or not np.isfinite(proxy).all():
+        raise ValueError('Proxy must have one finite row per observation')
     n = len(z)
     base = np.zeros((2, n)); aug = np.zeros((2, n)); counts = []
     for f in (0, 1):
@@ -80,7 +89,12 @@ def outcome_predictions(x, z, observed_y, proxy, r, fold, method):
                 raise ValueError('Missing observed training labels')
             xa = np.column_stack((x[train], proxy[train]))
             model_aug = rf().fit(xa, observed_y[train])
-            # Preserve the two application outcome-model definitions.
+            if method == 'covariate':
+                # Ordinary AIPW with the proxy as an additional predictor.
+                aug[arm, test] = model_aug.predict(np.column_stack((x[test], proxy[test])))
+                base[arm, test] = aug[arm, test]
+                continue
+            # Preserve the two progress outcome-model definitions.
             target = model_aug.predict(xa) if method == 'llm-eff' else observed_y[train]
             model_base = rf().fit(x[train], target)
             base[arm, test] = model_base.predict(x[test])
@@ -116,13 +130,15 @@ def benchmark(x, z, y, proxy, fold, method, weights):
             for name, w in weights.items()}
 
 
-def draw(x, z, y, proxy, fold, pilot, weights, clipping, weight_failures, refs, method, budget, trial, propensity='logistic'):
+def draw(x, z, y, proxy, fold, pilot, weights, clipping, weight_failures, refs, method, budget, trial, propensity='logistic',
+         *, variance_shrinkage=0.):
     seed = 20263000 + 100000*int(round(10*budget)) + trial
     u = np.random.RandomState(seed).uniform(size=len(z))
     pilot_r = pilot & (u < budget)
     pilot_y = np.where(pilot_r, y, np.nan)
     rows = []
-    for policy, r, pi, stage, fallback in designs(x, z, pilot_y, pilot, pilot_r, fold, budget, u, propensity):
+    for policy, r, pi, stage, fallback in designs(x, z, pilot_y, pilot, pilot_r, fold, budget, u, propensity,
+                                                   proxy=proxy, variance_shrinkage=variance_shrinkage):
         observed = np.where(r, y, np.nan)
         failure = ''; counts = []
         try:
@@ -132,7 +148,8 @@ def draw(x, z, y, proxy, fold, pilot, weights, clipping, weight_failures, refs, 
         for name in WEIGHTS:
             reason = weight_failures.get(name, '') or failure
             row = dict(method=method, trial=trial, annotation_seed=seed, budget=budget,
-                       policy=policy, weighting=name, comparison_status='failed' if reason else 'completed',
+                       policy=policy, weighting=name, variance_shrinkage=float(variance_shrinkage),
+                       comparison_status='failed' if reason else 'completed',
                        failure_reason=reason, annotations=int(r.sum()), expected_annotations=float(stage.sum()),
                        pilot_annotations=int(pilot_r.sum()), pilot_fraction=float(pilot.mean()),
                        fallback_units=fallback, singleton_cells=counts.count(1),
